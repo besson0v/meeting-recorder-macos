@@ -1,0 +1,107 @@
+import SwiftUI
+
+struct RecorderPopover: View {
+    @EnvironmentObject private var recorder: RecorderModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: recorder.isRecording ? "record.circle.fill" : "waveform.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(recorder.isRecording ? .red : .indigo)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(recorder.isStarting ? "Запрашиваю доступ…" : recorder.isPaused ? "Запись на паузе" : recorder.isRecording ? "Идёт запись" : "Готов к записи")
+                        .font(.headline)
+                    Text(recorder.isRecording ? recorder.elapsed.clockText : "Микрофон и звук встречи")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Button(action: recorder.toggleRecording) {
+                Label(recorder.isRecording ? "Завершить запись" : "Начать запись", systemImage: recorder.isRecording ? "stop.fill" : "record.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(recorder.isRecording ? .red : .indigo)
+            .controlSize(.large)
+            .keyboardShortcut(.space, modifiers: [.command, .shift])
+            .disabled(recorder.isStarting)
+
+            if recorder.isRecording {
+                Button(action: recorder.togglePause) {
+                    Label(recorder.isPaused ? "Продолжить" : "Пауза", systemImage: recorder.isPaused ? "play.fill" : "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.large)
+
+                VStack(spacing: 8) {
+                    SourceLevel(label: "Микрофон", systemImage: "mic.fill", level: recorder.microphoneLevel)
+                    SourceLevel(label: "Звук встречи", systemImage: "speaker.wave.2.fill", level: recorder.systemAudioLevel)
+                }
+            }
+
+            if let error = recorder.captureError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let processing = recorder.meetings.first(where: { $0.status == .processing }) {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text(processing.title).lineLimit(1)
+                        Spacer()
+                        Text(recorder.transcriptionProgress, format: .percent.precision(.fractionLength(0)))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: recorder.transcriptionProgress)
+                    Text("Локальная расшифровка")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Button("Открыть журнал") { openWindow(id: "journal") }
+                Spacer()
+                SettingsLink { Image(systemName: "gearshape") }
+                    .help("Настройки")
+                Button {
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    Image(systemName: "power")
+                }
+                .help("Завершить Meeting Recorder")
+                .accessibilityLabel("Завершить Meeting Recorder")
+            }
+        }
+        .padding(18)
+        .frame(width: 340)
+    }
+}
+
+private struct SourceLevel: View {
+    let label: String
+    let systemImage: String
+    let level: Float
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label(label, systemImage: systemImage)
+                .frame(width: 125, alignment: .leading)
+            ProgressView(value: Double(level))
+                .tint(level > 0.08 ? .green : .secondary)
+                .accessibilityValue(level > 0.08 ? "Есть сигнал" : "Тишина")
+            Image(systemName: level > 0.08 ? "checkmark.circle.fill" : "minus.circle")
+                .foregroundStyle(level > 0.08 ? .green : .secondary)
+                .accessibilityLabel(level > 0.08 ? "Есть сигнал" : "Тишина")
+        }
+        .font(.caption)
+    }
+}
