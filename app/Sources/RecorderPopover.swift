@@ -45,10 +45,13 @@ struct RecorderPopover: View {
             }
 
             if let error = recorder.captureError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(error)
+                        .lineLimit(3)
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
             }
 
             if let processing = recorder.meetings.first(where: { $0.status == .processing }) {
@@ -73,7 +76,7 @@ struct RecorderPopover: View {
                 SettingsLink { Image(systemName: "gearshape") }
                     .help("Настройки")
                 Button {
-                    NSApplication.shared.terminate(nil)
+                    MeetingRecorderAppDelegate.requestFullTermination()
                 } label: {
                     Image(systemName: "power")
                 }

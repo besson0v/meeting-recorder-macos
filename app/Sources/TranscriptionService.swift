@@ -11,9 +11,9 @@ enum TranscriptionError: LocalizedError {
         case .runtimeMissing:
             "Локальная модель расшифровки не найдена в приложении."
         case .conversionFailed(let detail):
-            "Не удалось подготовить аудио: \(detail)"
-        case .recognitionFailed(let detail):
-            "Ошибка локальной расшифровки: \(detail)"
+            detail.isEmpty ? "Не удалось подготовить аудио." : "Не удалось подготовить аудио. Подробности сохранены в журнале встречи."
+        case .recognitionFailed:
+            "Локальная расшифровка завершилась с ошибкой. Подробности сохранены в журнале встречи."
         case .resultMissing:
             "Модель завершила работу, но не создала расшифровку."
         }
@@ -43,14 +43,15 @@ final class TranscriptionService: @unchecked Sendable {
         let microphoneSource = fileManager.fileExists(atPath: directory.appendingPathComponent("microphone.caf").path)
             ? directory.appendingPathComponent("microphone.caf")
             : directory.appendingPathComponent("microphone.m4a")
-        async let microphone = recognize(
+        let microphoneSegments = try await recognize(
             source: microphoneSource,
             outputPrefix: directory.appendingPathComponent("microphone-transcript"),
             speaker: "Я",
             executable: executable,
             model: model
         )
-        async let system = recognize(
+        progress(0.46)
+        let systemSegments = try await recognize(
             source: directory.appendingPathComponent("system-audio.m4a"),
             outputPrefix: directory.appendingPathComponent("system-transcript"),
             speaker: "Собеседники",
@@ -58,9 +59,6 @@ final class TranscriptionService: @unchecked Sendable {
             model: model
         )
 
-        let microphoneSegments = try await microphone
-        progress(0.50)
-        let systemSegments = try await system
         progress(0.92)
 
         // With laptop speakers, the microphone can also hear the remote side.
@@ -93,6 +91,7 @@ final class TranscriptionService: @unchecked Sendable {
             source.path, wave.path, "-f", "WAVE", "-d", "LEI16@16000", "-c", "1"
         ])
         guard conversion.status == 0 else {
+            try? conversion.error.write(to: outputPrefix.appendingPathExtension("conversion-error.log"), atomically: true, encoding: .utf8)
             throw TranscriptionError.conversionFailed(conversion.error.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
@@ -107,6 +106,7 @@ final class TranscriptionService: @unchecked Sendable {
             "-t", "6"
         ])
         guard recognition.status == 0 else {
+            try? recognition.error.write(to: outputPrefix.appendingPathExtension("whisper-error.log"), atomically: true, encoding: .utf8)
             throw TranscriptionError.recognitionFailed(recognition.error.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         let json = outputPrefix.appendingPathExtension("json")

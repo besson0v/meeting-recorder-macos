@@ -25,5 +25,5 @@ codesign --force --deep --sign - \
     --requirements '=designated => identifier "com.mbessonov.meetingrecorder"' \
     "$APP_DIR"
 
-ditto -c -k --keepParent "$APP_DIR" "$OUTPUT_DIR/Meeting-Recorder-0.1.0.zip"
+ditto -c -k --keepParent "$APP_DIR" "$OUTPUT_DIR/Meeting-Recorder-0.1.1.zip"
 echo "$APP_DIR"

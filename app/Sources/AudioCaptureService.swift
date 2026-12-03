@@ -88,23 +88,45 @@ final class AudioCaptureService: NSObject, @unchecked Sendable {
         let engine = AVAudioEngine()
         let input = engine.inputNode
 
-        // Voice processing gives us automatic gain control and acoustic echo
-        // cancellation when the meeting is playing through Mac speakers.
-        try? input.setVoiceProcessingEnabled(true)
-
-        let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
+        // Do not enable AVAudioEngine voice processing here. On the target M1 Pro
+        // it exposes a 9-channel processing format, makes the microphone almost
+        // inaudible after downmixing and can duck the Mac's speaker output.
+        let inputFormat = input.inputFormat(forBus: 0)
+        guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0,
+              let monoFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: inputFormat.sampleRate,
+                channels: 1,
+                interleaved: false
+              ) else {
             throw CaptureError.couldNotStartMicrophone
         }
-        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        let converter = AVAudioConverter(from: inputFormat, to: monoFormat)
+        guard let converter else { throw CaptureError.couldNotStartMicrophone }
+        let file = try AVAudioFile(forWriting: url, settings: monoFormat.settings)
         microphoneFile = file
         microphoneEngine = engine
 
-        input.installTap(onBus: 0, bufferSize: 1_024, format: format) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
             guard let self, !self.isPaused else { return }
             self.microphoneQueue.async {
-                do { try self.microphoneFile?.write(from: buffer) } catch { }
-                self.latestMicrophoneLevel = Self.level(from: buffer)
+                let ratio = monoFormat.sampleRate / inputFormat.sampleRate
+                let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio))
+                guard let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: capacity) else { return }
+                var supplied = false
+                var conversionError: NSError?
+                let status = converter.convert(to: monoBuffer, error: &conversionError) { _, inputStatus in
+                    if supplied {
+                        inputStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    supplied = true
+                    inputStatus.pointee = .haveData
+                    return buffer
+                }
+                guard status != .error, conversionError == nil else { return }
+                do { try self.microphoneFile?.write(from: monoBuffer) } catch { }
+                self.latestMicrophoneLevel = Self.level(from: monoBuffer)
                 self.publishLevels()
             }
         }
