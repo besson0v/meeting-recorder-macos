@@ -4,17 +4,16 @@
 import Foundation
 
 enum CaptureError: LocalizedError {
-    case microphoneDenied
-    case screenCaptureDenied
-    case noDisplay
-    case couldNotStartMicrophone
+    case microphoneDenied, screenCaptureDenied, noDisplay, couldNotStartMicrophone
+    case invalidAudio
 
     var errorDescription: String? {
         switch self {
-        case .microphoneDenied: "Нет доступа к микрофону. Разрешите его в Системных настройках → Конфиденциальность и безопасность → Микрофон."
-        case .screenCaptureDenied: "Нет доступа к системному звуку. Разрешите запись экрана и системного аудио в Системных настройках → Конфиденциальность и безопасность."
+        case .microphoneDenied: "Разрешите Meeting Recorder доступ к микрофону."
+        case .screenCaptureDenied: "Разрешите Meeting Recorder запись системного звука."
         case .noDisplay: "Не удалось найти экран для захвата системного звука."
         case .couldNotStartMicrophone: "Не удалось запустить запись микрофона."
+        case .invalidAudio: "Запись аудио прервалась. Сохранённые дорожки доступны в папке встречи."
         }
     }
 }
@@ -22,317 +21,260 @@ enum CaptureError: LocalizedError {
 final class AudioCaptureService: NSObject, @unchecked Sendable {
     var onLevels: (@Sendable (Float, Float) -> Void)?
 
-    private let systemQueue = DispatchQueue(label: "com.mbessonov.meetingrecorder.system-audio")
-    private let microphoneQueue = DispatchQueue(label: "com.mbessonov.meetingrecorder.microphone")
-    private var microphoneEngine: AVAudioEngine?
-    private var microphoneFile: AVAudioFile?
-    private var latestMicrophoneLevel: Float = 0
-    private var latestSystemLevel: Float = 0
-    private var microphoneGain: Float = 1
+    private enum Source: String, CaseIterable {
+        case microphone = "microphone"
+        case system = "system-audio"
+    }
+
+    private let queue = DispatchQueue(label: "com.mbessonov.meetingrecorder.capture")
+    private var engine: AVAudioEngine?
     private var stream: SCStream?
-    private var systemWriter: AVAssetWriter?
-    private var systemInput: AVAssetWriterInput?
-    private var systemSessionStarted = false
-    private var isPaused = false
+    // Written and read only on queue, including disk writes.
+    private var directory: URL?
+    private var started: CMTime?
+    private var ended: CMTime?
+    private var pauseEvents: [(Bool, CMTime)] = []
+    private var tracks: [Source: Track] = [:]
+    private var levels: [Source: Float] = [:]
+    private var failure: (any Error)?
 
     func start(in directory: URL) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard await requestMicrophonePermission() else { throw CaptureError.microphoneDenied }
-        try startMicrophone(at: directory.appendingPathComponent("microphone.caf"))
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CaptureError.microphoneDenied }
         do {
-            try await startSystemAudio(at: directory.appendingPathComponent("system-audio.m4a"))
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first else { throw CaptureError.noDisplay }
+            let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+            let configuration = SCStreamConfiguration()
+            configuration.width = 2
+            configuration.height = 2
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            configuration.capturesAudio = true
+            configuration.excludesCurrentProcessAudio = true
+            configuration.sampleRate = 48_000
+            configuration.channelCount = 2
+            let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+            self.stream = stream
+            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+            try await stream.startCapture()
+            try startMicrophone()
+            queue.sync {
+                self.directory = directory
+                started = Self.now
+            }
         } catch {
-            stopMicrophone()
+            _ = await stop()
             throw error
         }
     }
 
     func setPaused(_ paused: Bool) {
-        isPaused = paused
-        if paused {
-            latestMicrophoneLevel = 0
-            latestSystemLevel = 0
-            publishLevels()
+        let time = Self.now
+        queue.sync {
+            guard started != nil, ended == nil else { return }
+            pauseEvents.append((paused, time))
+            if paused {
+                levels.removeAll()
+                onLevels?(0, 0)
+            }
         }
     }
 
-    func stop() async {
-        stopMicrophone()
+    @discardableResult
+    func stop() async -> (any Error)? {
+        let end = Self.now
+        queue.sync { ended = end }
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
         try? await stream?.stopCapture()
         stream = nil
-
-        await withCheckedContinuation { continuation in
-            systemQueue.async { [weak self] in
-                guard let self else { continuation.resume(); return }
-                self.systemInput?.markAsFinished()
-                if let writer = self.systemWriter, writer.status == .writing {
-                    writer.finishWriting { continuation.resume() }
-                } else {
-                    continuation.resume()
-                }
-                self.systemWriter = nil
-                self.systemInput = nil
-                self.systemSessionStarted = false
+        return queue.sync {
+            defer {
+                directory = nil
+                started = nil
+                ended = nil
+                pauseEvents.removeAll()
+                tracks.removeAll()
+                levels.removeAll()
+                failure = nil
             }
+            for track in tracks.values {
+                do {
+                    let timeline = makeTimeline(scale: track.scale)
+                    if let count = timeline?.finalFrameCount { try track.pad(to: count) }
+                } catch { failure = failure ?? error }
+            }
+            if started != nil, tracks.count != Source.allCases.count { failure = failure ?? CaptureError.invalidAudio }
+            return failure
         }
     }
 
-    private func requestMicrophonePermission() async -> Bool {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: return true
-        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .audio)
-        default: return false
-        }
-    }
+    private static var now: CMTime { CMClockGetTime(CMClockGetHostTimeClock()) }
 
-    private func startMicrophone(at url: URL) throws {
+    private func startMicrophone() throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
-
-        // Do not enable AVAudioEngine voice processing here. On the target M1 Pro
-        // it exposes a 9-channel processing format, makes the microphone almost
-        // inaudible after downmixing and can duck the Mac's speaker output.
-        let inputFormat = input.inputFormat(forBus: 0)
-        guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0,
-              let monoFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: inputFormat.sampleRate,
-                channels: 1,
-                interleaved: false
-              ) else {
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
             throw CaptureError.couldNotStartMicrophone
         }
-        let converter = AVAudioConverter(from: inputFormat, to: monoFormat)
-        guard let converter else { throw CaptureError.couldNotStartMicrophone }
-        let file = try AVAudioFile(forWriting: url, settings: monoFormat.settings)
-        microphoneFile = file
-        microphoneEngine = engine
-
-        input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
-            guard let self, !self.isPaused else { return }
-            self.microphoneQueue.async {
-                let ratio = monoFormat.sampleRate / inputFormat.sampleRate
-                let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio))
-                guard let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: capacity) else { return }
-                var supplied = false
-                var conversionError: NSError?
-                let status = converter.convert(to: monoBuffer, error: &conversionError) { _, inputStatus in
-                    if supplied {
-                        inputStatus.pointee = .noDataNow
-                        return nil
-                    }
-                    supplied = true
-                    inputStatus.pointee = .haveData
-                    return buffer
-                }
-                guard status != .error, conversionError == nil else { return }
-                self.applyAutomaticMicrophoneGain(to: monoBuffer)
-                do { try self.microphoneFile?.write(from: monoBuffer) } catch { }
-                self.latestMicrophoneLevel = Self.level(from: monoBuffer)
-                self.publishLevels()
-            }
+        input.installTap(onBus: 0, bufferSize: 1_024, format: format) { [weak self] buffer, timestamp in
+            guard let self, timestamp.isHostTimeValid else { return }
+            let pts = CMClockMakeHostTimeFromSystemUnits(timestamp.hostTime)
+            guard let snapshot = try? Track.copy(buffer, offset: 0, count: Int(buffer.frameLength)) else { return }
+            let captured = CapturedBuffer(buffer: snapshot)
+            self.queue.async { self.write(captured.buffer, at: pts, source: .microphone) }
         }
         engine.prepare()
-        do {
-            try engine.start()
-        } catch {
+        do { try engine.start() } catch {
             input.removeTap(onBus: 0)
-            microphoneFile = nil
-            microphoneEngine = nil
-            throw CaptureError.couldNotStartMicrophone
+            throw error
         }
+        self.engine = engine
     }
 
-    private func stopMicrophone() {
-        microphoneEngine?.inputNode.removeTap(onBus: 0)
-        microphoneEngine?.stop()
-        microphoneEngine = nil
-        microphoneFile = nil
-        latestMicrophoneLevel = 0
-        microphoneGain = 1
+    private func makeTimeline(scale: Int32) -> CaptureTimeline? {
+        guard let started else { return nil }
+        func frames(_ time: CMTime) -> Int64 {
+            CMTimeConvertScale(time - started, timescale: scale, method: .roundHalfAwayFromZero).value
+        }
+        var timeline = CaptureTimeline(start: 0)
+        for (paused, time) in pauseEvents { timeline.setPaused(paused, at: frames(time)) }
+        if let ended { timeline.stop(at: frames(ended)) }
+        return timeline
     }
 
-    private func startSystemAudio(at url: URL) async throws {
-        let content: SCShareableContent
+    private func write(_ buffer: AVAudioPCMBuffer, at pts: CMTime, source: Source) {
+        guard let started, let directory, pts.isNumeric, buffer.frameLength > 0 else { return }
+        let scale = Int32(buffer.format.sampleRate.rounded())
+        guard scale > 0, let timeline = makeTimeline(scale: scale) else { return }
+        let start = CMTimeConvertScale(pts - started, timescale: scale, method: .roundHalfAwayFromZero).value
+        // A mismatched clock must not create arbitrarily large silent files.
+        let watermark = CMTimeConvertScale(Self.now - started, timescale: scale, method: .roundHalfAwayFromZero).value
+        guard start >= -Int64(scale)*5, start <= watermark + Int64(scale) else {
+            failure = failure ?? CaptureError.invalidAudio
+            return
+        }
+        let slices = timeline.slices(for: start..<(start + Int64(buffer.frameLength)),
+                                     committingThrough: watermark)
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let track: Track
+            if let existing = tracks[source] {
+                guard existing.format == buffer.format else { throw CaptureError.invalidAudio }
+                track = existing
+            } else {
+                track = try Track(format: buffer.format, url: directory.appendingPathComponent(source.rawValue + ".caf"))
+                tracks[source] = track
+            }
+            for slice in slices { try track.write(buffer, slice: slice) }
+            if !slices.isEmpty {
+                levels[source] = Track.level(buffer)
+                onLevels?(levels[.microphone] ?? 0, levels[.system] ?? 0)
+            }
         } catch {
-            throw CaptureError.screenCaptureDenied
-        }
-        guard let display = content.displays.first else { throw CaptureError.noDisplay }
-
-        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-        let configuration = SCStreamConfiguration()
-        configuration.width = 2
-        configuration.height = 2
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        configuration.capturesAudio = true
-        configuration.excludesCurrentProcessAudio = true
-        configuration.sampleRate = 48_000
-        configuration.channelCount = 2
-
-        let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
-        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: 48_000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 160_000
-        ])
-        input.expectsMediaDataInRealTime = true
-        guard writer.canAdd(input) else { throw CaptureError.screenCaptureDenied }
-        writer.add(input)
-        guard writer.startWriting() else { throw writer.error ?? CaptureError.screenCaptureDenied }
-        systemWriter = writer
-        systemInput = input
-
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: systemQueue)
-        do {
-            try await stream.startCapture()
-            self.stream = stream
-        } catch {
-            throw CaptureError.screenCaptureDenied
+            failure = failure ?? error
         }
     }
 
-    private func publishLevels() {
-        onLevels?(latestMicrophoneLevel, latestSystemLevel)
+    private struct CapturedBuffer: @unchecked Sendable {
+        let buffer: AVAudioPCMBuffer
     }
 
-    private static func level(from buffer: AVAudioPCMBuffer) -> Float {
-        guard let channels = buffer.floatChannelData else { return 0 }
-        let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return 0 }
-        var peak: Float = 0
-        for channel in 0..<Int(buffer.format.channelCount) {
-            for frame in 0..<frames { peak = max(peak, abs(channels[channel][frame])) }
+    private final class Track {
+        let format: AVAudioFormat
+        let scale: Int32
+        let file: AVAudioFile
+
+        init(format: AVAudioFormat, url: URL) throws {
+            self.format = format
+            self.scale = Int32(format.sampleRate.rounded())
+            file = try AVAudioFile(forWriting: url, settings: format.settings,
+                                   commonFormat: format.commonFormat, interleaved: format.isInterleaved)
         }
-        let decibels = peak > 0 ? 20 * log10(peak) : -60
-        return normalizedLevel(decibels)
-    }
 
-    private static func normalizedLevel(_ decibels: Float) -> Float {
-        // A linear amplitude meter makes normal speech look almost silent.
-        // Map the useful speech range (-55...0 dB) to the visible range instead.
-        guard decibels > -55 else { return 0 }
-        return min(1, max(0, (decibels + 55) / 55))
-    }
-
-    /// The built-in microphone can arrive around 20–30 dB below ScreenCaptureKit's
-    /// system-audio stream (especially when macOS Input volume is below 100%). Keep
-    /// the original source separation, but bring ordinary speech to a useful level
-    /// before writing/transcribing it. The gain follows speech peaks slowly upward
-    /// and immediately downward, so a sudden loud sound cannot clip badly.
-    private func applyAutomaticMicrophoneGain(to buffer: AVAudioPCMBuffer) {
-        guard let channels = buffer.floatChannelData else { return }
-        let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return }
-
-        var peak: Float = 0
-        for channel in 0..<Int(buffer.format.channelCount) {
-            for frame in 0..<frames {
-                peak = max(peak, abs(channels[channel][frame]))
+        func pad(to frame: Int64) throws {
+            guard frame > file.framePosition else { return }
+            guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else {
+                throw CaptureError.invalidAudio
+            }
+            while frame > file.framePosition {
+                silence.frameLength = AVAudioFrameCount(min(4096, frame - file.framePosition))
+                for channel in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) {
+                    if let data = channel.mData { memset(data, 0, Int(channel.mDataByteSize)) }
+                }
+                try file.write(from: silence)
             }
         }
 
-        // Do not turn room noise into full-scale audio. Once actual speech appears,
-        // aim its short-term peak at -6 dBFS, capped at +18 dB of digital gain.
-        if peak >= 0.01 {
-            let requested = min(8, max(1, 0.5 / peak))
-            microphoneGain = requested < microphoneGain
-                ? requested
-                : (microphoneGain * 0.9 + requested * 0.1)
+        func write(_ input: AVAudioPCMBuffer, slice: CaptureTimeline.Slice) throws {
+            let position = max(file.framePosition, slice.destination.lowerBound)
+            let count = slice.destination.upperBound - position
+            guard count > 0 else { return }
+            try pad(to: position)
+            let offset = slice.source.lowerBound + position - slice.destination.lowerBound
+            try file.write(from: Self.copy(input, offset: Int(offset), count: Int(count)))
         }
 
-        for channel in 0..<Int(buffer.format.channelCount) {
-            for frame in 0..<frames {
-                channels[channel][frame] = min(0.98, max(-0.98, channels[channel][frame] * microphoneGain))
+        static func copy(_ input: AVAudioPCMBuffer, offset: Int, count: Int) throws -> AVAudioPCMBuffer {
+            let format = input.format
+            guard count > 0, let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
+                throw CaptureError.invalidAudio
             }
+            output.frameLength = AVAudioFrameCount(count)
+            let stride = Int(format.streamDescription.pointee.mBytesPerFrame)
+            guard stride > 0 else { throw CaptureError.invalidAudio }
+            let from = UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList)
+            let to = UnsafeMutableAudioBufferListPointer(output.mutableAudioBufferList)
+            guard from.count == to.count else { throw CaptureError.invalidAudio }
+            for (a, b) in zip(from, to) {
+                let length = count * stride
+                let skip = offset * stride
+                guard let inputData = a.mData, let outputData = b.mData,
+                      Int(a.mDataByteSize) >= skip + length, Int(b.mDataByteSize) >= length else {
+                    throw CaptureError.invalidAudio
+                }
+                memcpy(outputData, inputData.advanced(by: skip), length)
+            }
+            return output
         }
-    }
 
-    /// Reads a ScreenCaptureKit audio buffer using its real ASBD/AudioBufferList.
-    /// System audio is commonly non-interleaved, so treating the stack's first
-    /// AudioBuffer as the whole signal makes the meter appear stuck on some Macs.
-    private static func level(from sampleBuffer: CMSampleBuffer) -> Float {
-        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(description) else {
-            return 0
-        }
-        let asbd = streamDescription.pointee
-        let channels = Int(asbd.mChannelsPerFrame)
-        let bits = Int(asbd.mBitsPerChannel)
-        let nonInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
-        let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
-        let isSigned = asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0
-        let bufferCount = nonInterleaved ? channels : 1
-        guard asbd.mFormatID == kAudioFormatLinearPCM, channels > 0, bufferCount > 0 else { return 0 }
-
-        let bytesPerSample = channels > 0 && asbd.mBytesPerFrame > 0
-            ? Int(asbd.mBytesPerFrame) / (nonInterleaved ? 1 : channels)
-            : (bits + 7) / 8
-        guard (isFloat && bits == 32 && bytesPerSample == 4)
-                || (!isFloat && isSigned && [2, 3, 4].contains(bytesPerSample)) else { return 0 }
-
-        let list = AudioBufferList.allocate(maximumBuffers: bufferCount)
-        defer { free(list.unsafeMutablePointer) }
-        var blockBuffer: CMBlockBuffer?
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: list.unsafeMutablePointer,
-            bufferListSize: AudioBufferList.sizeInBytes(maximumBuffers: bufferCount),
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            blockBufferOut: &blockBuffer
-        )
-        guard status == noErr, blockBuffer != nil else { return 0 }
-
-        return withExtendedLifetime(blockBuffer) {
+        static func level(_ buffer: AVAudioPCMBuffer) -> Float {
+            guard buffer.format.commonFormat == .pcmFormatFloat32 else { return 0 }
             var peak: Float = 0
-            for audioBuffer in list {
-                guard let data = audioBuffer.mData else { continue }
-                let sampleCount = Int(audioBuffer.mDataByteSize) / bytesPerSample
-                let raw = UnsafeRawPointer(data)
-                for index in 0..<sampleCount {
-                    let offset = index * bytesPerSample
-                    let value: Float
-                    if isFloat {
-                        value = abs(raw.loadUnaligned(fromByteOffset: offset, as: Float.self))
-                    } else if bytesPerSample == 2 {
-                        value = abs(Float(raw.loadUnaligned(fromByteOffset: offset, as: Int16.self)) / 32_768)
-                    } else if bytesPerSample == 3 {
-                        let b = raw.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                        var integer = Int32(b[0]) | Int32(b[1]) << 8 | Int32(b[2]) << 16
-                        if integer & 0x0080_0000 != 0 { integer |= ~0x00FF_FFFF }
-                        value = abs(Float(integer) / 8_388_608)
-                    } else {
-                        value = abs(Float(raw.loadUnaligned(fromByteOffset: offset, as: Int32.self)) / 2_147_483_648)
-                    }
-                    peak = max(peak, value)
+            for channel in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+                guard let data = channel.mData else { continue }
+                let values = data.assumingMemoryBound(to: Float.self)
+                for index in 0..<(Int(channel.mDataByteSize) / MemoryLayout<Float>.stride) {
+                    peak = max(peak, abs(values[index]))
                 }
             }
-            let decibels = peak > 0 ? 20 * log10(peak) : -60
-            return normalizedLevel(decibels)
+            return max(0, min(1, (20 * log10(max(peak, 0.00001)) + 55) / 55))
         }
     }
 }
 
 extension AudioCaptureService: SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, sampleBuffer.isValid, !isPaused else { return }
-        if !systemSessionStarted {
-            systemWriter?.startSession(atSourceTime: sampleBuffer.presentationTimeStamp)
-            systemSessionStarted = true
+        guard type == .audio, sampleBuffer.isValid, let description = sampleBuffer.formatDescription,
+              sampleBuffer.numSamples > 0 else { return }
+        let format = AVAudioFormat(cmAudioFormatDescription: description)
+        let count = AVAudioFrameCount(sampleBuffer.numSamples)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else {
+            failure = failure ?? CaptureError.invalidAudio
+            return
         }
-        if systemInput?.isReadyForMoreMediaData == true {
-            systemInput?.append(sampleBuffer)
+        buffer.frameLength = count
+        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(
+            sampleBuffer, at: 0, frameCount: Int32(count), into: buffer.mutableAudioBufferList
+        ) == noErr else {
+            failure = failure ?? CaptureError.invalidAudio
+            return
         }
-
-        latestSystemLevel = Self.level(from: sampleBuffer)
-        publishLevels()
+        write(buffer, at: sampleBuffer.presentationTimeStamp, source: .system)
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: any Error) { }
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        queue.async { self.failure = self.failure ?? error }
+    }
 }

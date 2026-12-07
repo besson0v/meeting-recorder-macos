@@ -44,6 +44,14 @@ struct RecorderPopover: View {
                 }
             }
 
+            if let message = recorder.shortcutError {
+                Text(message).font(.caption).foregroundStyle(.orange)
+            }
+
+            if let warning = recorder.storageWarning {
+                Label(warning, systemImage: "folder.badge.questionmark").font(.caption).foregroundStyle(.orange)
+            }
+
             if let error = recorder.captureError {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -54,17 +62,12 @@ struct RecorderPopover: View {
                 .foregroundStyle(.red)
             }
 
-            if let processing = recorder.meetings.first(where: { $0.status == .processing }) {
+            if let job = recorder.active {
                 VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        Text(processing.title).lineLimit(1)
-                        Spacer()
-                        Text(recorder.transcriptionProgress, format: .percent.precision(.fractionLength(0)))
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: recorder.transcriptionProgress)
-                    Text("Локальная расшифровка")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(recorder.meetings.first(where: { $0.id == job.meetingID })?.title ?? "Расшифровка")
+                        .lineLimit(1)
+                    ProgressView(value: recorder.progress)
+                    Text(job.mode.label + " расшифровка").font(.caption).foregroundStyle(.secondary)
                 }
             }
 
@@ -76,7 +79,7 @@ struct RecorderPopover: View {
                 SettingsLink { Image(systemName: "gearshape") }
                     .help("Настройки")
                 Button {
-                    MeetingRecorderAppDelegate.requestFullTermination()
+                    if recorder.confirmMemoExit() { MeetingRecorderAppDelegate.requestFullTermination() }
                 } label: {
                     Image(systemName: "power")
                 }

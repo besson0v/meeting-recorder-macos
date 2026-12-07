@@ -5,23 +5,33 @@ struct Meeting: Identifiable, Hashable {
     var title: String
     var date: Date
     var duration: TimeInterval
-    var category: String
+    var categoryID: UUID?
     var tags: [String]
     var status: MeetingStatus
     var transcript: String
+    var detailedTranscript: String? = nil
     var memo: String
     var recordingDirectory: URL?
+    var hasAudio = true
+    var audioRemoved = false
+    var protectedAudio = false
+    var language: TranscriptionLanguage?
+    var fastVersions = TranscriptRevisions()
+    var detailedVersions = TranscriptRevisions()
+
+    func revisions(_ mode: TranscriptionMode) -> TranscriptRevisions {
+        mode == .fast ? fastVersions : detailedVersions
+    }
 
     enum MeetingStatus: String, Hashable {
         case ready = "Готово"
         case processing = "Расшифровка"
         case failed = "Ошибка"
+        case empty = "Без расшифровки"
+        case interrupted = "Обработка прервана"
     }
 
-    static let examples: [Meeting] = [
-        Meeting(id: UUID(), title: "Встреча 3 декабря, 16:00", date: .now, duration: 2842, category: "SAP", tags: ["интеграция", "команда"], status: .processing, transcript: "Расшифровка появится здесь после обработки записи.", memo: "", recordingDirectory: nil),
-        Meeting(id: UUID(), title: "Статус по проекту", date: .now.addingTimeInterval(-86_400), duration: 1937, category: "Проекты", tags: ["статус"], status: .ready, transcript: "Я: Давайте сверим текущий статус.\n\nСобеседник: Основной сценарий готов, осталась проверка интеграции.", memo: "Решили завершить проверку интеграции до пятницы.", recordingDirectory: nil)
-    ]
+
 }
 
 extension TimeInterval {

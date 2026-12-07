@@ -1,29 +1,56 @@
 #!/bin/zsh
 set -euo pipefail
 
-ROOT_DIR="${0:A:h}"
-OUTPUT_DIR="$ROOT_DIR/dist"
-APP_DIR="$OUTPUT_DIR/Meeting Recorder.app"
+root="${0:A:h}"
+runtime="${MEETING_RECORDER_RUNTIME:-$root/Runtime}"
+output="${1:-$root/dist}"
+app="$output/Meeting Recorder.app"
 
-cd "$ROOT_DIR"
-swift build -c release
+if [[ "$(uname -m)" != arm64 ]]; then
+    print -u2 'Сборка поддерживает Mac с Apple silicon.'
+    exit 1
+fi
+if [[ -e "$app" || -L "$app" ]]; then
+    print -u2 "Укажите новый каталог сборки. Приложение уже существует: $app"
+    exit 1
+fi
 
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-cp "$ROOT_DIR/.build/release/MeetingRecorder" "$APP_DIR/Contents/MacOS/MeetingRecorder"
-cp "$ROOT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
-if [[ -f "$ROOT_DIR/Resources/MeetingRecorder.icns" ]]; then
-    cp "$ROOT_DIR/Resources/MeetingRecorder.icns" "$APP_DIR/Contents/Resources/MeetingRecorder.icns"
-fi
-if [[ -d "$ROOT_DIR/Runtime/Whisper" ]]; then
-    cp -R "$ROOT_DIR/Runtime/Whisper" "$APP_DIR/Contents/Resources/Whisper"
-fi
-# Keep the designated requirement stable between local builds. Without an
-# explicit requirement an ad-hoc signature is identified by its changing
-# binary hash, so macOS asks for ScreenCapture permission after every rebuild.
+required=(
+    MeetingRecorder.icns
+    Whisper/whisper-cli
+    Whisper/whisper-vad-speech-segments
+    Whisper/ggml-large-v3-turbo-q5_0.bin
+    Whisper/ggml-silero-v6.2.0.bin
+    Whisper/LICENSE-Whisper-CPP
+    Whisper/LICENSE-Whisper-Models
+    Whisper/LICENSE-Silero-VAD
+    LocalVQE/liblocalvqe.0.dylib
+    LocalVQE/localvqe-v1.4-aec-200K-f32.gguf
+    LocalVQE/LICENSE
+    LocalVQE/LICENSE-ggml
+)
+for file in "${required[@]}"; do
+    [[ -f "$runtime/$file" ]] || { print -u2 "Отсутствует $runtime/$file"; exit 1; }
+done
+
+swift build --package-path "$root" -c release -Xswiftc -gnone
+mkdir -p "$output"
+stage="$(mktemp -d "$output/.build-app.XXXXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+bundle="$stage/Meeting Recorder.app"
+resources="$bundle/Contents/Resources"
+mkdir -p "$bundle/Contents/MacOS" "$resources/Whisper" "$resources/LocalVQE"
+cp -X "$root/.build/release/MeetingRecorder" "$bundle/Contents/MacOS/"
+cp -X "$root/Info.plist" "$bundle/Contents/"
+for file in "${required[@]}"; do
+    cp -X "$runtime/$file" "$resources/$file"
+done
+cp -X "$runtime/Whisper/"*.dylib "$resources/Whisper/"
+
+identifier="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$root/Info.plist")"
 codesign --force --deep --sign - \
-    --requirements '=designated => identifier "com.mbessonov.meetingrecorder"' \
-    "$APP_DIR"
-
-ditto -c -k --keepParent "$APP_DIR" "$OUTPUT_DIR/Meeting-Recorder-0.1.2.zip"
-echo "$APP_DIR"
+    --requirements "=designated => identifier \"$identifier\"" "$bundle"
+codesign --verify --deep --strict "$bundle"
+mv -n "$bundle" "$app"
+[[ ! -d "$bundle" ]] || { print -u2 "Каталог приложения уже существует: $app"; exit 1; }
+print "$app"
