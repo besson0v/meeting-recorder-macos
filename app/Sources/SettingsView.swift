@@ -23,19 +23,7 @@ struct SettingsView: View {
                     ForEach(TranscriptionLanguage.allCases) { Text($0.title).tag($0) }
                 }
                 Text("Язык отдельной встречи можно выбрать в её опциях расшифровки.").font(.caption)
-                if let progress = recorder.modelDownloadProgress {
-                    ProgressView(value: progress) {
-                        Text(progress >= 1 ? "Проверяем контрольную сумму модели…" : "Скачивается Whisper Large v3")
-                    }
-                } else if recorder.detailedModelAvailable {
-                    LabeledContent("Подробная модель", value: "Large v3 установлена")
-                } else {
-                    Button("Скачать Large v3 · 2,9 ГиБ", systemImage: "arrow.down.circle") {
-                        recorder.downloadDetailedModel()
-                    }
-                    Text("Для загрузки нужен интернет. Затем модель работает офлайн.").font(.caption)
-                }
-                if let message = recorder.modelDownloadError { Text(message).foregroundStyle(.red) }
+                DetailedModelSetup()
             }
             Section("Хранение") {
                 LabeledContent("Выбранная папка") { Text(recorder.preferredFolder.path).textSelection(.enabled) }
@@ -107,6 +95,26 @@ struct SettingsView: View {
                 do { try await recorder.transferFallback(); error = nil }
                 catch { self.error = error.localizedDescription }
             }
+        }
+    }
+}
+
+struct DetailedModelSetup: View {
+    @EnvironmentObject private var recorder: RecorderModel
+
+    var body: some View {
+        if let progress = recorder.modelDownloadProgress {
+            ProgressView(value: progress) {
+                Text(progress >= 1 ? "Проверяем контрольную сумму модели…" : "Скачивается Whisper Large v3")
+            }
+        } else if recorder.detailedModelAvailable {
+            Label("Large v3 установлена", systemImage: "checkmark.circle")
+        } else {
+            Button("Скачать Large v3 · 2,9 ГиБ", systemImage: "arrow.down.circle") {
+                recorder.downloadDetailedModel()
+            }
+            Text("Для загрузки нужен интернет. Затем модель работает офлайн.").font(.caption)
+            if let message = recorder.modelDownloadError { Text(message).foregroundStyle(.red) }
         }
     }
 }

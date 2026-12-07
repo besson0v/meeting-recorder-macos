@@ -45,7 +45,7 @@ cp -X "$root/Info.plist" "$bundle/Contents/"
 for file in "${required[@]}"; do
     cp -X "$runtime/$file" "$resources/$file"
 done
-cp -X "$runtime/Whisper/"*.dylib "$resources/Whisper/"
+cp -PX "$runtime/Whisper/"*.dylib "$resources/Whisper/"
 
 identifier="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$root/Info.plist")"
 codesign --force --deep --sign - \

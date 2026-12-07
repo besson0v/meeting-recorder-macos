@@ -260,6 +260,7 @@ private struct MeetingDetail: View {
     @State private var index = 0
     @State private var showsInfo = false
     @State private var showsTranscriptEditor = false
+    @State private var showsDetailedModelSetup = false
     @State private var editText = ""
     @State private var document: TranscriptMarkdownDocument?
     @State private var filename = ""
@@ -325,6 +326,22 @@ private struct MeetingDetail: View {
             }
         }
         .sheet(isPresented: $showsInfo) { MeetingEditor(meeting: meeting) }
+        .sheet(isPresented: $showsDetailedModelSetup) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Модель для подробной расшифровки").font(.headline)
+                DetailedModelSetup()
+                HStack {
+                    Spacer()
+                    Button("Закрыть", role: .cancel) { showsDetailedModelSetup = false }
+                    if recorder.detailedModelAvailable {
+                        Button("Запустить подробную") {
+                            showsDetailedModelSetup = false
+                            recorder.runTranscription(id: meeting.id, mode: .detailed)
+                        }.keyboardShortcut(.defaultAction)
+                    }
+                }
+            }.padding(20).frame(width: 430)
+        }
         .sheet(isPresented: $showsTranscriptEditor) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Редактировать расшифровку").font(.headline)
@@ -428,7 +445,13 @@ private struct MeetingDetail: View {
             Menu("Действия", systemImage: "ellipsis.circle") {
                 if meeting.hasAudio {
                     Button("Запустить быструю") { recorder.runTranscription(id: meeting.id, mode: .fast) }
-                    Button("Запустить подробную") { recorder.runTranscription(id: meeting.id, mode: .detailed) }
+                    Button("Запустить подробную") {
+                        if recorder.detailedModelAvailable {
+                            recorder.runTranscription(id: meeting.id, mode: .detailed)
+                        } else {
+                            showsDetailedModelSetup = true
+                        }
+                    }
                     Menu("Опции расшифровки · Язык") {
                         ForEach(TranscriptionLanguage.allCases) { option in
                             Button(option.title) {
