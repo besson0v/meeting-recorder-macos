@@ -16,7 +16,6 @@ if [[ -e "$app" || -L "$app" ]]; then
 fi
 
 required=(
-    MeetingRecorder.icns
     Whisper/whisper-cli
     Whisper/whisper-vad-speech-segments
     Whisper/ggml-large-v3-turbo-q5_0.bin
@@ -45,6 +44,7 @@ cp -X "$root/Info.plist" "$bundle/Contents/"
 for file in "${required[@]}"; do
     cp -X "$runtime/$file" "$resources/$file"
 done
+cp -X "$root/Resources/MeetingRecorder.icns" "$resources/"
 cp -PX "$runtime/Whisper/"*.dylib "$resources/Whisper/"
 
 identifier="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$root/Info.plist")"

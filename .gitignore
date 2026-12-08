@@ -3,7 +3,6 @@
 app/.build/
 app/dist/
 app/Runtime/
-app/Resources/*.icns
 DerivedData/
 *.xcuserstate
 *.wav

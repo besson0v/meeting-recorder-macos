@@ -6,12 +6,15 @@ struct MeetingMemoPanel: View {
     @EnvironmentObject private var recorder: RecorderModel
     let meeting: Meeting
     let hit: NSRange?
+    @Binding var expanded: Bool
+    let availableHeight: CGFloat
     @State private var content = NSAttributedString(string: "")
     @State private var original = NSAttributedString(string: "")
     @State private var editing = false
     @State private var pending: [URL] = []
     @State private var stored: [URL] = []
     @State private var error: String?
+    @State private var feedback: String?
     @StateObject private var controls = MemoEditorControls()
 
     var body: some View {
@@ -19,11 +22,20 @@ struct MeetingMemoPanel: View {
             HStack {
                 Text("Мемо").font(.title2.weight(.bold))
                 Spacer()
+                Button(expanded ? "Свернуть мемо" : "Развернуть мемо",
+                       systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+                    expanded.toggle()
+                }
                 if editing {
                     Button("Прикрепить файл", systemImage: "paperclip") { attach() }
                     Button("Отмена") { _ = recorder.confirmMemoExit() }
                     Button("Сохранить") { _ = finish(true) }.buttonStyle(.borderedProminent)
                 } else {
+                    Menu("Перевести мемо", systemImage: "character.bubble") {
+                        ForEach(MemoPrompt.languages, id: \.self) { language in
+                            Button(language) { copyTranslationRequest(language: language) }
+                        }
+                    }.disabled(content.length == 0)
                     Button("Редактировать", systemImage: "pencil") { begin() }
                     Button("Сохранить PDF", systemImage: "doc.richtext") { export() }.disabled(content.length == 0)
                 }
@@ -34,11 +46,16 @@ struct MeetingMemoPanel: View {
                     Button("Заголовок", systemImage: "textformat.size.larger") { controls.heading() }
                     Button("Список", systemImage: "list.bullet") { controls.bullet() }
                     Button("Таблица", systemImage: "tablecells") { controls.table() }
+                    Button("Вставить схему", systemImage: "photo") {
+                        controls.pasteVisual {
+                            error = "Не удалось вставить схему. Скопируйте только нужный блок или его снимок."
+                        }
+                    }
                 }
             }
             if editing || content.length > 0 {
                 MemoSurface(content: content, editing: editing, highlight: visibleHit, update: { content = $0 }, controls: controls)
-                    .frame(minHeight: editing ? 340 : 160, idealHeight: 430)
+                    .frame(minHeight: expanded ? max(340, availableHeight - 160) : (editing ? 340 : 160), idealHeight: 430)
                     .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
             } else {
                 Text("Мемо ещё не добавлено.").foregroundStyle(.secondary)
@@ -55,8 +72,20 @@ struct MeetingMemoPanel: View {
                 Label(file.lastPathComponent, systemImage: "paperclip").foregroundStyle(.secondary)
             }
             if let error { Text(error).foregroundStyle(.red) }
+            if let feedback { Text(feedback).font(.caption).foregroundStyle(.secondary) }
         }
         .onAppear { load() }
+    }
+
+    private func copyTranslationRequest(language: String) {
+        let request = """
+        Переведи мемо. Язык перевода — \(language). Сохрани структуру, имена, числа, даты, таймкоды и статусы решений. Используй текст ниже как источник для перевода.
+
+        \(content.string)
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(request, forType: .string)
+        feedback = "Запрос на перевод скопирован. Готовый перевод можно вставить в редактор."
     }
 
     private var visibleHit: NSRange? {

@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var recorder: RecorderModel
     @AppStorage(TranscriptionLanguage.preferenceKey) private var language = TranscriptionLanguage.russian
+    @State private var editingMemoPrompt = false
     @State private var editingShortcut = false
     @State private var shortcutChoice: RecorderShortcut?
     @State private var error: String?
@@ -24,6 +25,9 @@ struct SettingsView: View {
                 }
                 Text("Язык отдельной встречи можно выбрать в её опциях расшифровки.").font(.caption)
                 DetailedModelSetup()
+            }
+            Section("Мемо") {
+                Button("Общий промпт и язык мемо…") { editingMemoPrompt = true }
             }
             Section("Хранение") {
                 LabeledContent("Выбранная папка") { Text(recorder.preferredFolder.path).textSelection(.enabled) }
@@ -46,6 +50,7 @@ struct SettingsView: View {
         .frame(width: 560, height: 445)
         .padding()
         .onAppear { recorder.refreshStorage() }
+        .sheet(isPresented: $editingMemoPrompt) { MemoPromptEditor(directory: nil) }
         .sheet(isPresented: $editingShortcut) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Нажмите новое сочетание").font(.headline)

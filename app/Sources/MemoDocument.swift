@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 @MainActor
 enum MemoDocument {
@@ -159,9 +160,33 @@ enum MemoDocument {
 
 @MainActor
 final class MemoTextView: NSTextView {
+    private var snapshot: MemoHTMLSnapshot?
+
+    func pasteVisual(onFailure: @escaping @MainActor () -> Void) {
+        let board = NSPasteboard.general
+        if let image = NSImage(pasteboard: board) {
+            insertImage(image)
+            return
+        }
+        guard snapshot == nil, let html = board.string(forType: .html), !html.isEmpty else {
+            onFailure()
+            return
+        }
+        let original = attributedString().copy() as? NSAttributedString
+        let range = selectedRange()
+        snapshot = MemoHTMLSnapshot(html: html) { [weak self] image in
+            guard let self else { return }
+            self.snapshot = nil
+            guard self.isEditable, self.attributedString() == original,
+                  let image else { onFailure(); return }
+            self.insertImage(image, at: range)
+        }
+    }
+
     override func paste(_ sender: Any?) {
         let board = NSPasteboard.general
-        if let value = board.string(forType: .string),
+        if board.availableType(from: [.rtfd, .rtf, .html]) == nil,
+           let value = board.string(forType: .string),
            value.contains("\n|") || value.hasPrefix("## ") {
             insertText(MemoDocument.styledMarkdown(value), replacementRange: selectedRange())
         } else if board.availableType(from: [.rtfd, .rtf, .html, .string]) == nil,
@@ -172,17 +197,17 @@ final class MemoTextView: NSTextView {
         }
     }
 
-    private func insertImage(_ image: NSImage) {
+    private func insertImage(_ image: NSImage, at range: NSRange? = nil) {
         let wrapper = image.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
             .map(FileWrapper.init(regularFileWithContents:))
         wrapper?.preferredFilename = "\(UUID().uuidString).png"
         let attachment = NSTextAttachment(fileWrapper: wrapper)
         if wrapper == nil { attachment.image = image }
-        let width = min(image.size.width, 420)
+        let width = min(image.size.width, max(420, bounds.width - 32))
         if image.size.width > 0 {
             attachment.bounds = NSRect(x: 0, y: 0, width: width, height: width * image.size.height / image.size.width)
         }
-        insertText(NSAttributedString(attachment: attachment), replacementRange: selectedRange())
+        insertText(NSAttributedString(attachment: attachment), replacementRange: range ?? selectedRange())
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -215,6 +240,51 @@ final class MemoTextView: NSTextView {
             }
         }
         super.mouseDown(with: event)
+    }
+}
+
+@MainActor
+private final class MemoHTMLSnapshot: NSObject, WKNavigationDelegate {
+    private let webView: WKWebView
+    private var completion: (@MainActor (NSImage?) -> Void)?
+
+    init(html: String, completion: @escaping @MainActor (NSImage?) -> Void) {
+        self.completion = completion
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 800), configuration: config)
+        super.init()
+        webView.navigationDelegate = self
+        webView.loadHTMLString("""
+        <!doctype html><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+        <style>body{background:white;color:#181818;font:16px system-ui;margin:16px}img{max-width:100%}</style>
+        """ + html, baseURL: nil)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            self?.finish(nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        action.request.url?.scheme == "about" ? .allow : .cancel
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.evaluateJavaScript("Math.ceil(document.documentElement.scrollHeight)") { [weak self] value, _ in
+            guard let self, let height = value as? CGFloat, height <= 2400 else { self?.finish(nil); return }
+            self.webView.setFrameSize(NSSize(width: 960, height: height))
+            let options = WKSnapshotConfiguration()
+            options.rect = self.webView.bounds
+            self.webView.takeSnapshot(with: options) { [weak self] image, _ in self?.finish(image) }
+        }
+    }
+
+    private func finish(_ image: NSImage?) {
+        let callback = completion
+        completion = nil
+        callback?(image)
     }
 }
 
@@ -253,6 +323,8 @@ final class MemoEditorControls: ObservableObject {
     func bullet() { insert(NSAttributedString(string: "• ")) }
 
     func table() { insert(MemoDocument.blankTable()) }
+
+    func pasteVisual(onFailure: @escaping @MainActor () -> Void) { view?.pasteVisual(onFailure: onFailure) }
 
     private func insert(_ value: NSAttributedString) {
         guard let view else { return }

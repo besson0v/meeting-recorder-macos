@@ -110,8 +110,11 @@ final class MeetingRecorderAppDelegate: NSObject, NSApplicationDelegate, UNUserN
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard recorder.confirmMemoExit() else { return .terminateCancel }
         guard Self.allowsFullTermination else {
-            sender.windows.forEach { $0.close() }
-            sender.hide(nil)
+            let windows = sender.windows.filter { $0.canBecomeMain && $0.isVisible }
+            Task { @MainActor in
+                for window in windows { window.orderOut(nil) }
+                sender.setActivationPolicy(.accessory)
+            }
             return .terminateCancel
         }
         return .terminateNow
@@ -131,7 +134,11 @@ struct MeetingRecorderApp: App {
         } label: {
             RecorderMenuIcon(recorder: recorder)
                 .task {
-                    appDelegate.openJournal = { openWindow(id: "journal") }
+                    appDelegate.openJournal = {
+                        NSApp.setActivationPolicy(.regular)
+                        openWindow(id: "journal")
+                        NSApp.activate()
+                    }
                     if ProcessInfo.processInfo.arguments.contains("--journal-smoke") { openWindow(id: "journal") }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

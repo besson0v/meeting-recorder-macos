@@ -7,6 +7,10 @@ struct JournalView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
     @State private var selection: UUID?
+    @State private var selectedMeetings: Set<UUID> = []
+    @State private var removal: Set<UUID> = []
+    @State private var contextEditor: Meeting?
+    @State private var contextAction: JournalContextAction?
     @State private var sidebar: Sidebar? = .all
     @State private var status: StateFilter = .all
     @State private var date: JournalDateFilter = .all
@@ -70,11 +74,22 @@ struct JournalView: View {
         } detail: {
             if let meeting = recorder.meetings.first(where: { $0.id == acceptedSelection }) {
                 MeetingDetail(meeting: meeting, hits: hits(meeting), query: query,
-                              initialMode: notificationMeeting == meeting.id ? notificationMode : nil)
+                              initialMode: notificationMeeting == meeting.id ? notificationMode : nil,
+                              contextAction: contextAction?.meetingID == meeting.id ? contextAction : nil,
+                              clearContextAction: { id in if contextAction?.id == id { contextAction = nil } })
                     .id(meeting.id)
             } else {
                 ContentUnavailableView("Выберите встречу", systemImage: "text.bubble")
             }
+        }
+        .sheet(item: $contextEditor) { MeetingEditor(meeting: $0) }
+        .confirmationDialog("Удалить выбранные встречи?", isPresented: Binding(
+            get: { !removal.isEmpty }, set: { if !$0 { removal = [] } }
+        ), presenting: removal) { ids in
+            Button("Удалить только аудио", role: .destructive) { removeSelected(ids, audioOnly: true) }
+            Button("Удалить встречи целиком", role: .destructive) { removeSelected(ids, audioOnly: false) }
+        } message: { ids in
+            Text("Выбрано встреч: \(ids.count). Удалённое будет перемещено в Корзину.")
         }
         .background(JournalWindowGuard { recorder.confirmMemoExit() })
         .onAppear {
@@ -88,16 +103,23 @@ struct JournalView: View {
             let first = notificationMeeting ?? recorder.meetings.first?.id
             acceptedSelection = first
             selection = first
+            selectedMeetings = Set([first].compactMap { $0 })
             offerFallback(recorder.pendingFallback)
         }
         .onChange(of: visibleMeetings.map(\.id)) { _, visible in
+            selectedMeetings.formIntersection(visible)
             if let selection, visible.contains(selection) { return }
             if recorder.editGuard == nil { selection = visible.first }
         }
         .onChange(of: selection) { _, next in
             guard next != acceptedSelection else { return }
-            if recorder.confirmMemoExit() { acceptedSelection = next }
-            else { selection = acceptedSelection }
+            if recorder.confirmMemoExit() {
+                acceptedSelection = next
+                if let next, !selectedMeetings.contains(next) { selectedMeetings = [next] }
+            } else {
+                selection = acceptedSelection
+                selectedMeetings = Set([acceptedSelection].compactMap { $0 })
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .journalWidth)) {
             visibility = ($0.object as? Bool == true) ? .detailOnly : .all
@@ -183,6 +205,16 @@ struct JournalView: View {
         }.navigationSplitViewColumnWidth(min: 170, ideal: 200)
     }
 
+    private func removeSelected(_ ids: Set<UUID>, audioOnly: Bool) {
+        let meetings = visibleMeetings.filter { ids.contains($0.id) }
+        var failures: [String] = []
+        for meeting in meetings where !audioOnly || meeting.hasAudio {
+            do { try recorder.remove(meeting.id, audioOnly: audioOnly, permanently: false) }
+            catch { failures.append("\(meeting.title) — \(error.localizedDescription)") }
+        }
+        if !failures.isEmpty { error = failures.joined(separator: "\n") }
+    }
+
     private var results: some View {
         VStack(spacing: 0) {
             if date != .all || status != .all {
@@ -192,9 +224,34 @@ struct JournalView: View {
                     Spacer()
                 }.padding(8).buttonStyle(.bordered)
             }
-            List(visibleMeetings, selection: $selection) { meeting in
+            List(visibleMeetings, selection: $selectedMeetings) { meeting in
                 row(meeting).tag(meeting.id)
-            }.overlay {
+            }
+            .onChange(of: selectedMeetings) { _, ids in
+                if !ids.contains(where: { $0 == selection }) {
+                    selection = visibleMeetings.first(where: { ids.contains($0.id) })?.id
+                }
+            }
+            .contextMenu(forSelectionType: UUID.self) { ids in
+                if ids.count == 1, let meeting = recorder.meetings.first(where: { ids.contains($0.id) }) {
+                    Button("Редактировать встречу") { if recorder.confirmMemoExit() { contextEditor = meeting } }
+                    meetingActions(meeting, hasTranscript: meeting.fastVersions.preferred != nil || meeting.detailedVersions.preferred != nil) { action in
+                        if acceptedSelection != meeting.id {
+                            guard recorder.confirmMemoExit() else { return }
+                            acceptedSelection = meeting.id
+                            selection = meeting.id
+                            selectedMeetings = [meeting.id]
+                        }
+                        contextAction = JournalContextAction(meetingID: meeting.id, action: action)
+                    }
+                }
+                if !ids.isEmpty {
+                    Button("Удалить…", role: .destructive) {
+                        if recorder.confirmMemoExit() { removal = ids }
+                    }
+                }
+            }
+            .overlay {
                 if visibleMeetings.isEmpty { ContentUnavailableView("Встречи не найдены", systemImage: "tray") }
             }
         }
@@ -246,17 +303,68 @@ struct JournalView: View {
     }
 }
 
+private enum MeetingAction {
+    case memoPrompt, transcribe(TranscriptionMode), language(TranscriptionLanguage)
+    case version(TranscriptionMode, TranscriptEdition), edit, export(Bool), audio(Bool), protect
+}
+
+private struct JournalContextAction {
+    let id = UUID()
+    let meetingID: UUID
+    let action: MeetingAction
+}
+
+@MainActor @ViewBuilder
+private func meetingActions(_ meeting: Meeting, hasTranscript: Bool,
+                            perform: @escaping @MainActor (MeetingAction) -> Void) -> some View {
+    Button("Промпт и язык мемо…") { perform(.memoPrompt) }
+    if meeting.hasAudio {
+        Button("Запустить быструю") { perform(.transcribe(.fast)) }
+        Button("Запустить подробную") { perform(.transcribe(.detailed)) }
+        Menu("Опции расшифровки · Язык") {
+            ForEach(TranscriptionLanguage.allCases) { option in
+                Button(option.title) { perform(.language(option)) }
+            }
+        }
+    }
+    if hasTranscript {
+        Menu("Версия текста") {
+            ForEach(TranscriptionMode.allCases) { mode in
+                ForEach(TranscriptEdition.allCases) { edition in
+                    if meeting.revisions(mode)[edition] != nil {
+                        Button("\(mode.label) · \(edition.label)") { perform(.version(mode, edition)) }
+                    }
+                }
+            }
+        }
+        Button("Редактировать текст") { perform(.edit) }
+        Button("Экспорт Markdown") { perform(.export(false)) }
+        Button("Экспорт Markdown для мемо") { perform(.export(true)) }
+    }
+    if meeting.hasAudio {
+        Divider()
+        Button("Смешанный WAV") { perform(.audio(false)) }
+        Button("Исходные дорожки для тестов (.zip)") { perform(.audio(true)) }
+        Button(meeting.protectedAudio ? "Снять отметку «Хранить аудио»" : "Хранить аудио") { perform(.protect) }
+    }
+}
+
 private struct MeetingDetail: View {
     let meeting: Meeting
     let hits: [JournalHit]
     let query: String
     let initialMode: TranscriptionMode?
+    let contextAction: JournalContextAction?
+    let clearContextAction: (UUID) -> Void
     @EnvironmentObject private var recorder: RecorderModel
     @StateObject private var playback = MeetingPlaybackModel()
     @State private var mode: TranscriptionMode = .fast
     @State private var edition: TranscriptEdition = .current
     @State private var expanded = false
     @State private var fullWidth = false
+    @State private var memoExpanded = false
+    @State private var memoViewport: CGFloat = 0
+    @State private var showsMemoPrompt = false
     @State private var index = 0
     @State private var showsInfo = false
     @State private var showsTranscriptEditor = false
@@ -280,7 +388,8 @@ private struct MeetingDetail: View {
     private var export: TranscriptExport? {
         guard !text.isEmpty else { return nil }
         return TranscriptExport(title: meeting.title, date: meeting.date,
-                                version: "\(mode.label) · \(edition.label.lowercased())", transcript: text)
+                                version: "\(mode.label) · \(edition.label.lowercased())", transcript: text,
+                                memoPrompt: MemoPrompt.effective(in: meeting.recordingDirectory))
     }
 
     var body: some View {
@@ -302,11 +411,16 @@ private struct MeetingDetail: View {
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        header.id("header")
-                        MeetingMemoPanel(meeting: meeting, hit: memoHit).id("memo")
-                        transcriptBlock.id("transcript")
+                        if !memoExpanded { header.id("header") }
+                        MeetingMemoPanel(meeting: meeting, hit: memoHit, expanded: $memoExpanded, availableHeight: memoViewport).id("memo")
+                        if !memoExpanded { transcriptBlock.id("transcript") }
                     }
                     .padding(24).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { memoViewport = $0 }
+                .onChange(of: memoExpanded) { _, next in
+                    NotificationCenter.default.post(name: .journalWidth, object: next || fullWidth)
+                    reader.scrollTo("memo", anchor: .top)
                 }
                 .onAppear { selectPreferred(initialMode); expanded = meeting.memo.isEmpty; jump(reader) }
                 .onChange(of: hits) { _, _ in index = 0; jump(reader) }
@@ -317,6 +431,12 @@ private struct MeetingDetail: View {
             }
         }
         .onDisappear { playback.stop() }
+        .onChange(of: contextAction?.id, initial: true) { _, _ in
+            guard let contextAction else { return }
+            if export == nil { selectPreferred(initialMode) }
+            perform(contextAction.action)
+            clearContextAction(contextAction.id)
+        }
         .toolbar {
             Button("Редактировать встречу", systemImage: "pencil") { showsInfo = true }
             Button(fullWidth ? "Показать журнал" : "Развернуть карточку",
@@ -325,6 +445,7 @@ private struct MeetingDetail: View {
                 NotificationCenter.default.post(name: .journalWidth, object: fullWidth)
             }
         }
+        .sheet(isPresented: $showsMemoPrompt) { MemoPromptEditor(directory: meeting.recordingDirectory) }
         .sheet(isPresented: $showsInfo) { MeetingEditor(meeting: meeting) }
         .sheet(isPresented: $showsDetailedModelSetup) {
             VStack(alignment: .leading, spacing: 14) {
@@ -400,7 +521,7 @@ private struct MeetingDetail: View {
             }
             if recorder.active?.meetingID == meeting.id {
                 HStack {
-                    ProgressView(value: recorder.progress) { Text(recorder.stopping ? "Останавливается…" : "Расшифровка") }
+                    ProgressView(value: recorder.progress) { Text(recorder.stopping ? "Останавливается…" : "Расшифровка · \(recorder.progress.formatted(.percent.precision(.fractionLength(0))))") }
                     Button("Остановить") { recorder.cancelTranscription(id: meeting.id) }.disabled(recorder.stopping)
                 }
             } else if let position = recorder.queue.firstIndex(where: { $0.meetingID == meeting.id }) {
@@ -443,50 +564,36 @@ private struct MeetingDetail: View {
                 Button("Копировать для мемо", systemImage: "text.document") { copy(export.markdown(forMemo: true)) }
             }
             Menu("Действия", systemImage: "ellipsis.circle") {
-                if meeting.hasAudio {
-                    Button("Запустить быструю") { recorder.runTranscription(id: meeting.id, mode: .fast) }
-                    Button("Запустить подробную") {
-                        if recorder.detailedModelAvailable {
-                            recorder.runTranscription(id: meeting.id, mode: .detailed)
-                        } else {
-                            showsDetailedModelSetup = true
-                        }
-                    }
-                    Menu("Опции расшифровки · Язык") {
-                        ForEach(TranscriptionLanguage.allCases) { option in
-                            Button(option.title) {
-                                do { try recorder.setLanguage(option, id: meeting.id) }
-                                catch { self.error = error.localizedDescription }
-                            }
-                        }
-                    }
-                }
-                Menu("Версия текста") {
-                    ForEach(TranscriptionMode.allCases) { choice in
-                        ForEach(TranscriptEdition.allCases) { variant in
-                            if meeting.revisions(choice)[variant] != nil {
-                                Button("\(choice.label) · \(variant.label)") { mode = choice; edition = variant }
-                            }
-                        }
-                    }
-                }.disabled(export == nil)
-                if let export {
-                    Button("Редактировать текст") { editText = text; showsTranscriptEditor = true }
-                    Button("Экспорт Markdown") { saveMarkdown(export, forMemo: false) }
-                    Button("Экспорт Markdown для мемо") { saveMarkdown(export, forMemo: true) }
-                }
-                if let directory = meeting.recordingDirectory, meeting.hasAudio {
-                    Divider()
-                    Button("Смешанный WAV") { saveAudio(directory, archive: false) }.disabled(exportingAudio)
-                    Button("Исходные дорожки для тестов (.zip)") { saveAudio(directory, archive: true) }.disabled(exportingAudio)
-                    Button(meeting.protectedAudio ? "Снять отметку «Хранить аудио»" : "Хранить аудио") {
-                        do { try recorder.protectAudio(!meeting.protectedAudio, id: meeting.id) }
-                        catch { self.error = error.localizedDescription }
-                    }
-                    Button("Удалить аудио", role: .destructive) { deletion = .audio }
-                }
+                meetingActions(meeting, hasTranscript: export != nil, perform: perform)
+                if meeting.hasAudio { Button("Удалить аудио", role: .destructive) { deletion = .audio } }
                 Button("Удалить встречу целиком", role: .destructive) { deletion = .meeting }
             }
+        }
+    }
+
+    private func perform(_ action: MeetingAction) {
+        switch action {
+        case .memoPrompt: showsMemoPrompt = true
+        case .transcribe(let choice):
+            if choice == .detailed && !recorder.detailedModelAvailable { showsDetailedModelSetup = true }
+            else { recorder.runTranscription(id: meeting.id, mode: choice) }
+        case .language(let language):
+            do { try recorder.setLanguage(language, id: meeting.id) }
+            catch { self.error = error.localizedDescription }
+        case .version(let mode, let edition):
+            self.mode = mode
+            self.edition = edition
+        case .edit:
+            guard export != nil else { return }
+            editText = text
+            showsTranscriptEditor = true
+        case .export(let forMemo):
+            if let export { saveMarkdown(export, forMemo: forMemo) }
+        case .audio(let archive):
+            if let directory = meeting.recordingDirectory, !exportingAudio { saveAudio(directory, archive: archive) }
+        case .protect:
+            do { try recorder.protectAudio(!meeting.protectedAudio, id: meeting.id) }
+            catch { self.error = error.localizedDescription }
         }
     }
 
@@ -641,6 +748,7 @@ private struct MeetingPlayer: View {
         .padding(14)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
         .onDisappear { playback.stop() }
+
     }
 }
 

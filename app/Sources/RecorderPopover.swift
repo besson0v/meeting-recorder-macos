@@ -74,7 +74,11 @@ struct RecorderPopover: View {
             Divider()
 
             HStack {
-                Button("Открыть журнал") { openWindow(id: "journal") }
+                Button("Открыть журнал") {
+                    NSApp.setActivationPolicy(.regular)
+                    openWindow(id: "journal")
+                    NSApp.activate()
+                }
                 Spacer()
                 SettingsLink { Image(systemName: "gearshape") }
                     .help("Настройки")
