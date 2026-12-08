@@ -1,10 +1,10 @@
-# Install Meeting Recorder 0.1.10
+# Install Meeting Recorder 0.1.11
 
 [Русский](INSTALL.md) · English
 
 You need an Apple silicon Mac (M1 or later) running macOS 15 or newer. The disk image is about 550 MB. The app interface is in Russian. English is available as a transcription language.
 
-1. Open the [0.1.10 release page](https://github.com/besson0v/meeting-recorder-macos/releases/tag/v0.1.10#english). Under **Assets**, download **Meeting-Recorder-0.1.10-macOS-arm64.dmg**.
+1. Open the [0.1.11 release page](https://github.com/besson0v/meeting-recorder-macos/releases/tag/v0.1.11#english). Under **Assets**, download **Meeting-Recorder-0.1.11-macOS-arm64.dmg**.
 2. Open the disk image, drag **Meeting Recorder** into **Applications**, and eject the disk image.
 3. Open Meeting Recorder from Applications. Apple has not notarized this prerelease. If macOS blocks the app after the first launch attempt and you trust the source, go to **System Settings → Privacy & Security → Open Anyway**. [Apple's instructions](https://support.apple.com/en-us/102445)
 4. When you first start a recording, grant access to the **microphone** and **screen and system audio recording**. If macOS asks you to reopen Meeting Recorder, do so before testing.

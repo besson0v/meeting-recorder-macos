@@ -4,9 +4,9 @@
 
 Meeting Recorder captures microphone and system audio on separate tracks. Transcription starts on demand and runs locally. Use the meeting library to play recordings, edit transcripts, keep meeting notes, and search past meetings.
 
-**0.1.10 · prerelease · Apple silicon · macOS 15+**
+**0.1.11 · prerelease · Apple silicon · macOS 15+**
 
-[Download the disk image](https://github.com/besson0v/meeting-recorder-macos/releases/download/v0.1.10/Meeting-Recorder-0.1.10-macOS-arm64.dmg) · [Installation guide](docs/INSTALL.en.md) · [Release notes in English](https://github.com/besson0v/meeting-recorder-macos/releases/tag/v0.1.10#english)
+[Download the disk image](https://github.com/besson0v/meeting-recorder-macos/releases/download/v0.1.11/Meeting-Recorder-0.1.11-macOS-arm64.dmg) · [Installation guide](docs/INSTALL.en.md) · [Release notes in English](https://github.com/besson0v/meeting-recorder-macos/releases/tag/v0.1.11#english)
 
 ## Features
 
